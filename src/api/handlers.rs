@@ -58,6 +58,17 @@ pub async fn get_puzzle(
     {
         let origin = origin.to_ascii_lowercase();
         if !site.allowed_origins.contains(&origin) {
+            // Logged because the refusal is otherwise invisible server-side:
+            // the widget surfaces it only in the visitor's console, so an
+            // embedder whose real domain is missing from the list looks like
+            // "no traffic" here while their form is broken.
+            tracing::warn!(
+                event = "puzzle_refused",
+                reason = "origin_not_allowed",
+                site_key = %params.site_key,
+                origin = %origin,
+                "Puzzle refused"
+            );
             return Err(CaptchaError::OriginNotAllowed);
         }
     }
