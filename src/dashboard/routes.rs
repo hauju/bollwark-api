@@ -48,6 +48,11 @@ pub fn router(state: AdminState) -> Router {
             axum::routing::delete(erase_site_data),
         )
         .route("/v1/admin/sites/{id}/activity", get(site_activity))
+        .route("/v1/admin/sites/{id}/preview", get(preview))
+        .route(
+            "/v1/admin/sites/{id}/decisions",
+            get(decisions).post(label_decision),
+        )
         .route(
             "/v1/admin/sites/{id}/rotate",
             axum::routing::post(rotate_site),
@@ -128,6 +133,89 @@ async fn get_session(
             (StatusCode::INTERNAL_SERVER_ERROR, "query failed").into_response()
         }
     }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct DecisionFilter {
+    pub hours: Option<u32>,
+    pub q: Option<String>,
+    pub review: Option<bool>,
+    pub before: Option<i64>,
+    pub attempt: Option<i64>,
+    pub preview: Option<u32>,
+}
+
+async fn preview(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+    Path(site): Path<uuid::Uuid>,
+    Query(params): Query<AnalyticsParams>,
+) -> impl IntoResponse {
+    if let Err(resp) = check_auth(&state, &headers) {
+        return resp;
+    }
+    let thresholds = match state.store.get_site_by_key(&site).await {
+        Ok(Some(s)) => s.policy.resolve(&state.config).verify,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(e) => {
+            tracing::warn!(error=%e, "preview policy unavailable");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    match state
+        .sessions
+        .preview(site.to_string(), params.hours.unwrap_or(24))
+        .await
+    {
+        Ok(buckets) => Json(json!({
+            "block_min": thresholds.block_min,
+            "shadow_min": thresholds.shadow_min,
+            "buckets": buckets,
+        }))
+        .into_response(),
+        Err(e) => {
+            tracing::warn!(error=%e, "preview query failed");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+async fn decisions(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+    Path(site): Path<uuid::Uuid>,
+    Query(filter): Query<DecisionFilter>,
+) -> impl IntoResponse {
+    if let Err(resp) = check_auth(&state, &headers) {
+        return resp;
+    }
+    match state.sessions.decisions(site.to_string(), filter).await {
+        Ok(rows) => Json(rows).into_response(),
+        Err(e) => {
+            tracing::warn!(error = %e, "decision query failed");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+async fn label_decision(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+    Path(site): Path<uuid::Uuid>,
+    Json(body): Json<crate::api::types::FeedbackRequest>,
+) -> impl IntoResponse {
+    if let Err(resp) = check_auth(&state, &headers) {
+        return resp;
+    }
+    match state.log.label(body.challenge_id, site, body.verdict).await {
+        Ok(true) => StatusCode::NO_CONTENT,
+        Ok(false) => StatusCode::NOT_FOUND,
+        Err(e) => {
+            tracing::warn!(error = %e, "decision label failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    }
+    .into_response()
 }
 
 async fn get_stats(State(state): State<AdminState>, headers: HeaderMap) -> impl IntoResponse {

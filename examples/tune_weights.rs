@@ -58,6 +58,7 @@ fn project(v: &TrainingVerify, base: &SignalWeights, spam: bool) -> Option<Sampl
         return None;
     }
     let b = BehaviorPresence::Present(BehaviorReport {
+        solve_ms: None,
         mouse_moves: v.mouse_moves?,
         touches: v.touches?,
         interactions: v.interactions?,

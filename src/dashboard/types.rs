@@ -134,6 +134,29 @@ pub struct TrainingVerify {
     pub duplicate_blob: bool,
 }
 
+/// One group of accepted submissions. A missing score means the puzzle
+/// already triggered a monitored block, independent of the verify threshold.
+#[derive(Debug, Clone, Serialize)]
+pub struct PreviewBucket {
+    pub score: Option<u32>,
+    pub spam: u64,
+    pub legit: u64,
+    pub unknown: u64,
+}
+
+/// Site timeline excludes network identifiers and user agents.
+#[derive(Debug, Clone, Serialize)]
+pub struct Decision {
+    pub attempt: i64,
+    pub id: i64,
+    pub site_key: String,
+    pub ts: String,
+    pub challenge_id: Option<String>,
+    pub outcome: String,
+    pub signals: Vec<&'static str>,
+    pub label: Option<String>,
+}
+
 /// Wire format returned by the admin API. One row per puzzle decision; verify
 /// fields are populated when the matching `/v1/verify` call has occurred.
 #[derive(Debug, Clone, Serialize)]
@@ -267,6 +290,8 @@ pub struct Analytics {
     pub buckets: Vec<TimeBucket>,
     /// Combined bot-probability distribution, 10 bins (0–9 … 90–100).
     pub bot_histogram: Vec<u64>,
+    /// Widget solve times rounded to 10 ms, with counts for merging across sites.
+    pub solve_times: Vec<(u32, u64)>,
     /// Browser-family counts parsed from the logged User-Agent, sorted
     /// descending.
     pub browsers: Vec<BrowserCount>,
@@ -303,6 +328,12 @@ pub struct TimeBucket {
     pub tier_checkbox: u64,
     pub tier_hard_pow: u64,
     pub tier_block: u64,
+    pub monitored_blocks: u64,
+    pub false_positives: u64,
+    pub reviewed_blocks: u64,
+    /// Accepted submissions flagged at either stage, including reviewed ones.
+    pub flagged: u64,
+    pub needs_review: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]

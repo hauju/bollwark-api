@@ -96,6 +96,28 @@ impl Sessions {
         .map_err(QueryError::Sqlite)
     }
 
+    pub async fn preview(
+        &self,
+        site: String,
+        hours: u32,
+    ) -> Result<Vec<super::types::PreviewBucket>, QueryError> {
+        let path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || preview_blocking(&open_ro(&path)?, &site, hours))
+            .await?
+            .map_err(QueryError::Sqlite)
+    }
+
+    pub async fn decisions(
+        &self,
+        site: String,
+        filter: super::routes::DecisionFilter,
+    ) -> Result<Vec<super::types::Decision>, QueryError> {
+        let path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || decisions_blocking(&open_ro(&path)?, &site, &filter))
+            .await?
+            .map_err(QueryError::Sqlite)
+    }
+
     /// Aggregate counts grouped by site_key. Returns a map keyed by the
     /// site_key string so the caller can merge it with the in-memory site
     /// registry without re-scanning. Sites with zero recorded sessions are
@@ -160,6 +182,114 @@ fn open_ro(path: &PathBuf) -> rusqlite::Result<Connection> {
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
+}
+
+// Count an accepted submission once even if both scoring passes flagged it.
+const FLAGGED: &str =
+    "v.success = 1 AND (v.outcome = 'shadow_fail' OR v.monitored = 1 OR p.monitored = 1)";
+
+fn decision_start(hours: u32) -> String {
+    let hours = hours.clamp(1, 720);
+    let bucket = bucket_secs_for(hours);
+    let start = chrono::Utc::now().timestamp() - i64::from(hours) * 3600;
+    chrono::DateTime::from_timestamp(start / bucket * bucket, 0)
+        .unwrap()
+        .to_rfc3339()
+}
+
+fn preview_blocking(
+    conn: &Connection,
+    site: &str,
+    hours: u32,
+) -> rusqlite::Result<Vec<super::types::PreviewBucket>> {
+    let mut stmt = conn.prepare(
+        "SELECT CASE WHEN p.monitored=0 THEN v.score END,
+                COUNT(*) FILTER (WHERE l.verdict='spam'),
+                COUNT(*) FILTER (WHERE l.verdict='legit'),
+                COUNT(*) FILTER (WHERE l.verdict IS NULL)
+         FROM puzzle_decisions p
+         JOIN verify_decisions v ON v.challenge_id=p.challenge_id
+         LEFT JOIN labels l ON l.challenge_id=p.challenge_id AND l.site_key=p.site_key
+         WHERE p.site_key=?1 AND p.ts>=?2 AND v.success=1
+         GROUP BY 1 ORDER BY 1",
+    )?;
+    stmt.query_map(rusqlite::params![site, decision_start(hours)], |row| {
+        Ok(super::types::PreviewBucket {
+            score: row.get(0)?,
+            spam: row.get(1)?,
+            legit: row.get(2)?,
+            unknown: row.get(3)?,
+        })
+    })?
+    .collect()
+}
+
+fn decisions_blocking(
+    conn: &Connection,
+    site: &str,
+    filter: &super::routes::DecisionFilter,
+) -> rusqlite::Result<Vec<super::types::Decision>> {
+    let since = decision_start(filter.hours.unwrap_or(24));
+    let mut stmt = conn.prepare(&format!(
+        "SELECT p.id, p.site_key, p.ts, p.challenge_id,
+            CASE WHEN p.outcome = 'rejected' THEN 'rejected'
+                 WHEN v.success = 0 THEN v.outcome
+                 WHEN v.id IS NULL THEN 'issued'
+                 WHEN v.monitored = 1 OR p.monitored = 1 THEN 'monitored'
+                 ELSE v.outcome END, l.verdict,
+            p.sig_rate, p.sig_header_anomaly, p.sig_ip_reputation, p.sig_tls_fingerprint,
+            v.sig_honeypot, v.sig_time_on_page, v.sig_behavior, v.sig_remote_ip, COALESCE(v.id, 0)
+         FROM puzzle_decisions p
+         LEFT JOIN verify_decisions v ON v.challenge_id = p.challenge_id
+         LEFT JOIN labels l ON l.challenge_id = p.challenge_id AND l.site_key = p.site_key
+         WHERE p.site_key = ?1 AND p.ts >= ?2 AND (p.id, COALESCE(v.id, 0)) < (?3, ?7)
+           AND (?4 = '' OR instr(lower(p.challenge_id), lower(?4)) > 0)
+           AND (?5 = 0 OR ({FLAGGED} AND l.verdict IS NULL))
+           AND (?6 IS NULL OR (v.success=1 AND (p.monitored=1 OR v.score>=?6)))
+         ORDER BY p.id DESC, v.id DESC LIMIT 26"
+    ))?;
+    stmt.query_map(
+        rusqlite::params![
+            site,
+            since,
+            filter.before.unwrap_or(i64::MAX),
+            filter.q.as_deref().unwrap_or(""),
+            filter.review.unwrap_or(false),
+            filter.preview,
+            filter.attempt.unwrap_or(0),
+        ],
+        |r| {
+            let mut signals = vec![];
+            for (i, name) in [
+                "Request rate",
+                "Unusual headers",
+                "IP reputation",
+                "TLS fingerprint",
+                "Honeypot",
+                "Time on page",
+                "Browser behaviour",
+                "IP mismatch",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if opt_i64(r, i + 6)? > 0 {
+                    signals.push(name);
+                }
+            }
+            Ok(super::types::Decision {
+                attempt: r.get(14)?,
+                id: r.get(0)?,
+                site_key: r.get(1)?,
+                ts: r.get(2)?,
+                challenge_id: r.get(3)?,
+                outcome: r.get(4)?,
+                label: r.get(5)?,
+                signals,
+            })
+        },
+    )?
+    .collect()
 }
 
 fn list_blocking(conn: &Connection, limit: u32) -> rusqlite::Result<Vec<Session>> {
@@ -598,9 +728,15 @@ fn analytics_blocking(
             SUM(CASE WHEN p.tier = 'InvisiblePass' THEN 1 ELSE 0 END),
             SUM(CASE WHEN p.tier = 'Checkbox'      THEN 1 ELSE 0 END),
             SUM(CASE WHEN p.tier = 'HardPow'       THEN 1 ELSE 0 END),
-            SUM(CASE WHEN p.tier = 'Block'         THEN 1 ELSE 0 END)
+            SUM(CASE WHEN p.tier = 'Block'         THEN 1 ELSE 0 END),
+            SUM(v.monitored),
+            SUM(v.outcome = 'block' AND v.monitored = 0 AND l.verdict = 'legit'),
+            SUM(v.outcome = 'block' AND v.monitored = 0 AND l.verdict IS NOT NULL),
+            SUM({FLAGGED} AND l.verdict IS NULL),
+            SUM({FLAGGED})
          FROM puzzle_decisions p
          LEFT JOIN verify_decisions v ON v.challenge_id = p.challenge_id
+         LEFT JOIN labels l ON l.challenge_id = p.challenge_id AND l.site_key = p.site_key
          WHERE {FILTER}
          GROUP BY bucket"
     ))?;
@@ -622,6 +758,11 @@ fn analytics_blocking(
                 tier_checkbox: opt_i64(r, 10)? as u64,
                 tier_hard_pow: opt_i64(r, 11)? as u64,
                 tier_block: opt_i64(r, 12)? as u64,
+                monitored_blocks: opt_i64(r, 13)? as u64,
+                false_positives: opt_i64(r, 14)? as u64,
+                reviewed_blocks: opt_i64(r, 15)? as u64,
+                needs_review: opt_i64(r, 16)? as u64,
+                flagged: opt_i64(r, 17)? as u64,
             },
         ))
     })?;
@@ -772,7 +913,19 @@ fn analytics_blocking(
         countries.push(row?);
     }
 
+    let solve_times = conn
+        .prepare(&format!(
+            "SELECT ((v.solve_ms + 5) / 10) * 10, COUNT(*)
+         FROM puzzle_decisions p JOIN verify_decisions v ON v.challenge_id = p.challenge_id
+         WHERE {FILTER} AND v.solve_ms BETWEEN 0 AND 300000 AND v.outcome != 'pow_invalid'
+         GROUP BY 1 ORDER BY 1"
+        ))?
+        .query_map(rusqlite::params![&since_rfc, site_key], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(Analytics {
+        solve_times,
         window_hours: hours,
         bucket_secs: bucket_secs as u32,
         buckets,
@@ -1097,6 +1250,40 @@ mod tests {
     /// unenforced. Excluding it from the block counts would make monitor mode
     /// report nothing, which is the only thing it exists to do.
     #[test]
+    fn cursor_keeps_retries_for_the_same_puzzle() {
+        use super::super::routes::DecisionFilter;
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::dashboard::log::SCHEMA).unwrap();
+        conn.execute(
+            "INSERT INTO puzzle_decisions
+             (ts, challenge_id, site_key, ip, ip_count, site_count, score, tier, difficulty,
+              outcome, monitored, sig_rate, sig_header_anomaly, sig_ip_reputation,
+              sig_tls_fingerprint, tls_fingerprint)
+             VALUES (?1,'c1','s1','1.2.3.4',1,1,0,'Pass',16,'issued',0,0,0,0,0,'Skipped')",
+            [chrono::Utc::now().to_rfc3339()],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO verify_decisions
+             (ts, challenge_id, success, outcome, score, sig_honeypot, sig_time_on_page,
+              sig_behavior, time_on_page_ms, webdriver, monitored)
+             VALUES ('2026-01-01T00:00:01Z','c1',0,'invalid',0,0,0,0,5000,'false',0),
+                    ('2026-01-01T00:00:02Z','c1',1,'pass',0,0,0,0,5000,'false',0);",
+        )
+        .unwrap();
+        let mut filter = DecisionFilter::default();
+        let rows = decisions_blocking(&conn, "s1", &filter).unwrap();
+        assert_eq!(rows[0].outcome, "pass");
+        filter.before = Some(rows[0].id);
+        filter.attempt = Some(rows[0].attempt);
+        let older = decisions_blocking(&conn, "s1", &filter).unwrap();
+        assert_eq!(older.len(), 1);
+        assert_eq!(older[0].outcome, "invalid");
+        filter.attempt = None;
+        assert!(decisions_blocking(&conn, "s1", &filter).unwrap().is_empty());
+    }
+
+    #[test]
     fn monitored_rows_are_counted_as_blocks_and_flagged() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(crate::dashboard::log::SCHEMA).unwrap();
@@ -1107,7 +1294,7 @@ mod tests {
                 outcome, monitored, sig_rate, sig_header_anomaly, sig_ip_reputation,
                 sig_tls_fingerprint, tls_fingerprint, user_agent)
              VALUES
-               ('2026-01-01T00:00:00Z','c1','s','1.2.3.4',1,1,90,'Block',16,'issued',1,
+               ('2026-01-01T00:00:00Z','c1','s1','1.2.3.4',1,1,90,'Block',16,'issued',1,
                 30,30,30,0,'Skipped',NULL);
              INSERT INTO verify_decisions
                (ts, challenge_id, success, outcome, score, sig_honeypot, sig_time_on_page,
@@ -1134,6 +1321,95 @@ mod tests {
         assert!(session.monitored);
         let verify = session.verify.expect("verify section");
         assert!(verify.monitored);
+        let now = chrono::Utc::now();
+        conn.execute("UPDATE puzzle_decisions SET ts=?1", [now.to_rfc3339()])
+            .unwrap();
+        let filter = super::super::routes::DecisionFilter {
+            review: Some(true),
+            q: Some("c1".into()),
+            ..Default::default()
+        };
+        assert!(
+            decisions_blocking(&conn, "other", &filter)
+                .unwrap()
+                .is_empty()
+        );
+        let rows = decisions_blocking(&conn, "s1", &filter).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].outcome, "monitored");
+        assert!(rows[0].signals.contains(&"Honeypot"));
+        let read = || analytics_blocking(&conn, 24, now.timestamp(), Some("s1")).unwrap();
+        let a = read();
+        assert_eq!(a.buckets.iter().map(|b| b.flagged).sum::<u64>(), 1);
+        assert_eq!(a.buckets.iter().map(|b| b.monitored_blocks).sum::<u64>(), 1);
+        assert_eq!(a.buckets.iter().map(|b| b.needs_review).sum::<u64>(), 1);
+        // Only the puzzle would have blocked. Verify itself passed.
+        conn.execute(
+            "UPDATE verify_decisions SET monitored=0, outcome='pass'",
+            [],
+        )
+        .unwrap();
+        let a = read();
+        assert_eq!(a.buckets.iter().map(|b| b.flagged).sum::<u64>(), 1);
+        assert_eq!(a.buckets.iter().map(|b| b.needs_review).sum::<u64>(), 1);
+        assert_eq!(decisions_blocking(&conn, "s1", &filter).unwrap().len(), 1);
+        conn.execute(
+            "INSERT INTO labels VALUES ('c1','s1','legit',?1)",
+            [now.to_rfc3339()],
+        )
+        .unwrap();
+        assert!(decisions_blocking(&conn, "s1", &filter).unwrap().is_empty());
+        assert_eq!(
+            read()
+                .buckets
+                .iter()
+                .map(|b| b.false_positives)
+                .sum::<u64>(),
+            0
+        );
+        let a = read();
+        assert_eq!(a.buckets.iter().map(|b| b.flagged).sum::<u64>(), 1);
+        assert_eq!(a.buckets.iter().map(|b| b.needs_review).sum::<u64>(), 0);
+        let preview = || preview_blocking(&conn, "s1", 24).unwrap();
+        assert_eq!(preview()[0].score, None);
+        assert_eq!(preview()[0].legit, 1);
+        let mut simulation = super::super::routes::DecisionFilter {
+            preview: Some(101),
+            ..Default::default()
+        };
+        assert_eq!(
+            decisions_blocking(&conn, "s1", &simulation).unwrap().len(),
+            1
+        );
+        conn.execute("UPDATE puzzle_decisions SET monitored=0", [])
+            .unwrap();
+        assert_eq!(preview()[0].score, Some(100));
+        assert!(
+            decisions_blocking(&conn, "s1", &simulation)
+                .unwrap()
+                .is_empty()
+        );
+        simulation.preview = Some(100);
+        assert_eq!(
+            decisions_blocking(&conn, "s1", &simulation).unwrap().len(),
+            1
+        );
+        conn.execute("UPDATE verify_decisions SET success=0, outcome='block'", [])
+            .unwrap();
+        assert!(preview().is_empty());
+        assert!(
+            decisions_blocking(&conn, "s1", &simulation)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            read()
+                .buckets
+                .iter()
+                .map(|b| b.false_positives)
+                .sum::<u64>(),
+            1
+        );
         assert!(verify.success);
     }
 }

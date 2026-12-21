@@ -27,4 +27,8 @@ default = []
 axum = ["dep:axum"]
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }
+
+[[example]]
+name = "contact"
+required-features = ["axum"]

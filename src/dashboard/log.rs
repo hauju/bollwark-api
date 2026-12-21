@@ -70,6 +70,7 @@ CREATE TABLE IF NOT EXISTS verify_decisions (
     sig_time_on_page   INTEGER NOT NULL,
     sig_behavior       INTEGER NOT NULL,
     sig_remote_ip      INTEGER NOT NULL DEFAULT 0,
+    solve_ms INTEGER,
     time_on_page_ms INTEGER,
     webdriver       TEXT    NOT NULL,
     monitored       INTEGER NOT NULL DEFAULT 0,
@@ -218,6 +219,7 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE verify_decisions ADD COLUMN sig_remote_ip INTEGER NOT NULL DEFAULT 0",
     // Raw behaviour counters and probe flags, kept for the training copy.
     // NULL on pre-existing rows: they were never recorded.
+    "ALTER TABLE verify_decisions ADD COLUMN solve_ms INTEGER",
     "ALTER TABLE verify_decisions ADD COLUMN automation TEXT",
     "ALTER TABLE verify_decisions ADD COLUMN headless TEXT",
     "ALTER TABLE verify_decisions ADD COLUMN mouse_moves INTEGER",
@@ -839,13 +841,13 @@ fn insert_verify(conn: &Connection, r: &VerifyRecord) -> rusqlite::Result<()> {
             sig_honeypot, sig_time_on_page, sig_behavior,
             time_on_page_ms, webdriver, monitored, sig_remote_ip,
             automation, headless, mouse_moves, touches, interactions,
-            first_interaction_ms, impossible_timing, duplicate_blob
+            first_interaction_ms, impossible_timing, duplicate_blob, solve_ms
          ) VALUES (
             ?1, ?2, ?3, ?4, ?5,
             ?6, ?7, ?8,
             ?9, ?10, ?11, ?12,
             ?13, ?14, ?15, ?16, ?17,
-            ?18, ?19, ?20
+            ?18, ?19, ?20, ?21
          )",
         params![
             ts,
@@ -874,6 +876,7 @@ fn insert_verify(conn: &Connection, r: &VerifyRecord) -> rusqlite::Result<()> {
                 .map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
             r.impossible_timing as i64,
             r.duplicate_blob as i64,
+            r.behavior.and_then(|b| b.solve_ms),
         ],
     )?;
     Ok(())

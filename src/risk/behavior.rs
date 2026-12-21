@@ -46,6 +46,9 @@ use serde::Deserialize;
 /// `mouse_moves: u32::MAX` cannot poison the score.
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
 pub struct BehaviorReport {
+    /// Widget-reported worker runtime for dashboard analytics only. Never scored.
+    #[serde(default)]
+    pub solve_ms: Option<u32>,
     #[serde(default)]
     pub mouse_moves: u32,
     #[serde(default)]
@@ -341,6 +344,7 @@ mod tests {
 
     fn report() -> BehaviorReport {
         BehaviorReport {
+            solve_ms: None,
             mouse_moves: 12,
             touches: 0,
             interactions: 3,
@@ -626,6 +630,7 @@ mod tests {
         // Older widgets omit both fields entirely — they must stay neutral so
         // existing integrations don't shift on rollout.
         let r = BehaviorReport {
+            solve_ms: None,
             mouse_moves: 30,
             touches: 0,
             interactions: 5,

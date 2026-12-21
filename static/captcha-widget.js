@@ -5,6 +5,10 @@
 
   const SCRIPT_SRC = document.currentScript && document.currentScript.src;
   const DEFAULT_SERVER_URL = inferServerUrl(SCRIPT_SRC);
+  // A second CAPTCHA on the same form may own the generic data-sitekey.
+  const MOUNT = document.currentScript?.hasAttribute("data-bollwark-only")
+    ? "[data-bollwark-sitekey]"
+    : "[data-bollwark-sitekey], [data-sitekey]:not(.g-recaptcha,.h-captcha,.cf-turnstile)";
 
   // Rewritten by the server when this file is served from `/v1/widget.js`, to
   // the immutable content-hashed asset directory (`/assets/<hash>`). Left as
@@ -354,9 +358,8 @@
       this.onVerify = options.onVerify || null;
 
       this.state = "idle";
-      this.worker = null;
-      this.workerBlobUrl = null;
-      this.solveStartTime = null;
+      // Each mount or reset owns its requests, timers and workers.
+      this._lifetime = new AbortController();
       this.puzzle = null;
       this.tier = null;
       this._uiRendered = false;
@@ -435,9 +438,11 @@
     // Fetch the puzzle eagerly so we know the tier before any user interaction.
     // For `invisible_pass`, this also kicks off the auto-solve.
     async _initFlow() {
+      const { signal } = this._lifetime;
       if (!this.siteKey) return; // testsite delays setting siteKey; reset() will retry
       try {
         const puzzle = await this._fetchPuzzleWithRetry();
+        if (signal.aborted) return;
         this.puzzle = puzzle;
         this.tier = puzzle.tier;
         this._schedulePuzzleRefresh();
@@ -446,6 +451,7 @@
           tier: puzzle.tier,
           difficulty: puzzle.difficulty,
         });
+        if (signal.aborted) return;
 
         // Invisible mode renders nothing for `invisible_pass` — just runs
         // PoW silently and fires onVerify. Any other tier needs user
@@ -458,6 +464,7 @@
           this._renderForTier();
         }
       } catch (err) {
+        if (signal.aborted) return;
         // Unreachable after retries: emit a failover claim so the form the
         // widget guards stays submittable. The claim proves nothing on its
         // own — the server honors it only against its own attested outage
@@ -575,18 +582,22 @@
     // token means their submit carries genuine proof of work instead of
     // spending the site's (rate-capped) failover budget.
     _scheduleFailoverRecovery() {
+      const { signal } = this._lifetime;
+      if (signal.aborted) return;
       this._clearPuzzleRefresh();
       this._refreshTimer = setTimeout(async () => {
         this._refreshTimer = null;
-        if (!this._failover) return;
+        if (signal.aborted || !this._failover) return;
         if (document.hidden) {
           this._scheduleFailoverRecovery();
           return;
         }
         try {
           const puzzle = await this._fetchPuzzle();
+          if (signal.aborted) return;
           this.puzzle = puzzle;
           const solution = await this._solvePow(puzzle);
+          if (signal.aborted) return;
           this._failover = false;
           this._injectToken(puzzle.challenge_id, solution.nonce);
           if (this.statusEl) this.statusEl.textContent = "";
@@ -599,6 +610,7 @@
             difficulty: puzzle.difficulty,
           });
         } catch (_) {
+          if (signal.aborted) return;
           // Still down (or a fresh block-tier decision on recovery) — keep the
           // failover token in place and check back.
           this._scheduleFailoverRecovery();
@@ -625,11 +637,7 @@
       this._tokenInput = input;
       this._refreshTokenInput();
 
-      if (!this._submitListenerInstalled) {
-        const handler = () => this._refreshTokenInput();
-        form.addEventListener("submit", handler, { capture: true });
-        this._submitListenerInstalled = true;
-      }
+      this._listenForSubmit(form);
     }
 
     // Look up a UI string in this widget's locale, falling back to English
@@ -933,7 +941,9 @@
     }
 
     async _runVerify() {
-      if (!this.puzzle) {
+      const { signal } = this._lifetime;
+      const puzzle = this.puzzle;
+      if (!puzzle) {
         if (this.statusEl) this.statusEl.textContent = this._t("no_puzzle");
         return;
       }
@@ -941,8 +951,9 @@
         this.state = "solving";
         this._updateUI();
 
-        const solution = await this._solvePow(this.puzzle);
-        this._injectToken(this.puzzle.challenge_id, solution.nonce);
+        const solution = await this._solvePow(puzzle);
+        if (signal.aborted) return;
+        this._injectToken(puzzle.challenge_id, solution.nonce);
 
         this.state = "verified";
         // _updateUI() is a no-op when no chrome is mounted (invisible-mode
@@ -951,12 +962,13 @@
 
         if (this.onVerify) {
           this.onVerify({
-            challenge_id: this.puzzle.challenge_id,
+            challenge_id: puzzle.challenge_id,
             nonce: solution.nonce,
             tier: this.tier,
           });
         }
       } catch (err) {
+        if (signal.aborted) return;
         console.error("Bollwark error:", err);
         this.state = "failed";
         if (this.statusEl) {
@@ -991,13 +1003,15 @@
     // the fail-open path. Retries only what's worth retrying: a 429 or 4xx is
     // returned immediately.
     async _fetchPuzzleWithRetry() {
+      const { signal } = this._lifetime;
       let lastErr;
       for (let attempt = 0; attempt <= FAILOVER_RETRY_DELAYS_MS.length; attempt++) {
         try {
+          if (signal.aborted) throw signal.reason;
           return await this._fetchPuzzle();
         } catch (err) {
           lastErr = err;
-          if (!CaptchaWidget._isUnreachable(err)) throw err;
+          if (signal.aborted || !CaptchaWidget._isUnreachable(err)) throw err;
           const delay = FAILOVER_RETRY_DELAYS_MS[attempt];
           if (delay === undefined) break;
           await new Promise((r) => setTimeout(r, delay));
@@ -1017,7 +1031,7 @@
       // request non-credentialed so the server's wildcard `Access-Control-
       // Allow-Origin: *` (its public surface is always wildcard) is valid;
       // `credentials: "include"` would force browsers to reject `*`.
-      const resp = await fetch(url, { credentials: "omit" });
+      const resp = await fetch(url, { credentials: "omit", signal: this._lifetime.signal });
       if (!resp.ok) {
         const body = await resp.text();
         // 429 carries a structured BlockedResponse JSON with `info_urls`
@@ -1081,6 +1095,7 @@
     }
 
     async _refreshPuzzle() {
+      const { signal } = this._lifetime;
       this._refreshTimer = null;
       if (this.state === "solving") {
         // A user-triggered solve is in flight; check back once it settles.
@@ -1097,16 +1112,24 @@
         const puzzle = await this._fetchPuzzle(
           this.puzzle && this.puzzle.challenge_id
         );
+        if (signal.aborted) return;
+        // A click can start a solve while the refresh request is in flight.
+        if (this.state === "solving") {
+          this._refreshTimer = setTimeout(() => this._refreshPuzzle(), 5000);
+          return;
+        }
         this.puzzle = puzzle;
         if (this.state === "verified") {
           // The token in the form references the old, about-to-expire
           // challenge. Re-solve in the background — state stays "verified",
           // so there's no visible churn — and swap the token in place.
           const solution = await this._solvePow(puzzle);
+          if (signal.aborted) return;
           this._injectToken(puzzle.challenge_id, solution.nonce);
         }
         this._schedulePuzzleRefresh();
       } catch (err) {
+        if (signal.aborted) return;
         // A visitor who was already on the page when the outage started: the
         // challenge in their form expires mid-outage, and every retry after
         // that submits a token the server will reject as expired. Once it's
@@ -1126,43 +1149,42 @@
       }
     }
 
-    _solvePow(puzzle) {
-      return new Promise((resolve, reject) => {
-        this.solveStartTime = performance.now();
-        this._powProgress = 0;
-
-        this._createWorker()
-          .then((worker) => {
-            this.worker = worker;
-
-            this.worker.onmessage = (e) => {
-              if (e.data.type === "progress") {
-                this._powProgress = e.data.nonce;
-                this._updateUI();
-              } else if (e.data.type === "solved") {
-                this._solveTime = (performance.now() - this.solveStartTime) / 1000;
-                this._powProgress = e.data.nonce;
-                this._destroyWorker();
-                resolve({ nonce: e.data.nonce });
-              } else if (e.data.type === "error") {
-                this._destroyWorker();
-                reject(new Error(e.data.message));
-              }
-            };
-
-            this.worker.onerror = (err) => {
-              this._destroyWorker();
-              reject(new Error("Worker error: " + err.message));
-            };
-
-            this.worker.postMessage({
-              prefix: puzzle.prefix,
-              difficulty: puzzle.difficulty,
-              algorithm: puzzle.algorithm,
-            });
-          })
-          .catch(reject);
-      });
+    async _solvePow(puzzle) {
+      const { signal } = this._lifetime;
+      const started = performance.now();
+      this._powProgress = 0;
+      const worker = await this._createWorker();
+      // Keep worker ownership local so stale callbacks cannot stop a later solve.
+      let cancel;
+      try {
+        if (signal.aborted) throw signal.reason;
+        return await new Promise((resolve, reject) => {
+          cancel = () => reject(signal.reason);
+          signal.addEventListener("abort", cancel, { once: true });
+          worker.onmessage = ({ data }) => {
+            if (signal.aborted) return;
+            if (data.type === "progress") {
+              this._powProgress = data.nonce;
+              this._updateUI();
+            } else if (data.type === "solved") {
+              this._solveTime = (performance.now() - started) / 1000;
+              this._powProgress = data.nonce;
+              resolve({ nonce: data.nonce });
+            } else if (data.type === "error") {
+              reject(new Error(data.message));
+            }
+          };
+          worker.onerror = err => reject(new Error("Worker error: " + err.message));
+          worker.postMessage({
+            prefix: puzzle.prefix,
+            difficulty: puzzle.difficulty,
+            algorithm: puzzle.algorithm,
+          });
+        });
+      } finally {
+        if (cancel) signal.removeEventListener("abort", cancel);
+        worker.terminate();
+      }
     }
 
     async _createWorker() {
@@ -1174,7 +1196,7 @@
         return new Worker(workerUrl);
       }
 
-      const resp = await fetch(workerUrl, { credentials: "omit" });
+      const resp = await fetch(workerUrl, { credentials: "omit", signal: this._lifetime.signal });
       if (!resp.ok) {
         throw new Error(`Worker fetch failed (${resp.status})`);
       }
@@ -1186,20 +1208,11 @@
         /importScripts\(["']vendor\/argon2\.umd\.min\.js["']\)/g,
         `importScripts(${JSON.stringify(vendorUrl)})`
       );
-      this.workerBlobUrl = URL.createObjectURL(
-        new Blob([source], { type: "text/javascript" })
-      );
-      return new Worker(this.workerBlobUrl);
-    }
-
-    _destroyWorker() {
-      if (this.worker) {
-        this.worker.terminate();
-        this.worker = null;
-      }
-      if (this.workerBlobUrl) {
-        URL.revokeObjectURL(this.workerBlobUrl);
-        this.workerBlobUrl = null;
+      const blobUrl = URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
+      try {
+        return new Worker(blobUrl);
+      } finally {
+        URL.revokeObjectURL(blobUrl);
       }
     }
 
@@ -1227,11 +1240,14 @@
       // finish solving the PoW. Critical for invisible_pass tier where PoW
       // completes before any user interaction. (Dwell time is derived
       // server-side from the challenge timestamp, so it isn't carried here.)
-      if (!this._submitListenerInstalled) {
-        const handler = () => this._refreshTokenInput();
-        form.addEventListener("submit", handler, { capture: true });
-        this._submitListenerInstalled = true;
-      }
+      this._listenForSubmit(form);
+    }
+
+    _listenForSubmit(form) {
+      if (this._onSubmit) return;
+      this._onSubmit = () => this._refreshTokenInput();
+      form.addEventListener("submit", this._onSubmit, { capture: true });
+      this._form = form;
     }
 
     _refreshTokenInput() {
@@ -1249,7 +1265,7 @@
         : {
             challenge_id: this._challengeId,
             nonce: this._nonce,
-            behavior: { ...this._behavior },
+            behavior: { ...this._behavior, solve_ms: Math.round(this._solveTime * 1000) },
           };
       const honeypotValue = this.honeypot ? this.honeypot.value : "";
       if (honeypotValue) payload.honeypot = honeypotValue;
@@ -1261,7 +1277,10 @@
     // ── Public Methods ──
 
     reset() {
-      this._destroyWorker();
+      if (this._tokenInput) this._tokenInput.value = "";
+      this._tokenInput = null;
+      this._lifetime.abort();
+      this._lifetime = new AbortController();
       this._clearPuzzleRefresh();
       this._refreshPending = false;
       this._failover = false;
@@ -1302,14 +1321,14 @@
 
   // ── Auto-Init ──
 
-  // Scan the DOM for `[data-sitekey]` containers and mount a widget on each.
+  // Mount the selected Bollwark containers once per node.
   // Idempotent: we tag mounted nodes so re-runs (after async script load in
   // an SPA, or a subsequent `Bollwark.scan()`) don't double-mount.
   function autoInit() {
-    document.querySelectorAll("[data-sitekey]").forEach((el) => {
+    document.querySelectorAll(MOUNT).forEach((el) => {
       if (el.dataset.bollwarkMounted === "1") return;
       const widget = new CaptchaWidget(el, {
-        sitekey: el.dataset.sitekey,
+        sitekey: el.dataset.bollwarkSitekey || el.dataset.sitekey,
         serverUrl: el.dataset.serverUrl || "",
         debug: el.dataset.debug,
         mode: el.dataset.mode,
@@ -1321,6 +1340,23 @@
     });
   }
   window.Bollwark.scan = autoInit;
+  // AJAX forms stay on the page after consuming a single-use token.
+  window.Bollwark.reset = target => findWidget(target)?.reset();
+  // SPA routes can leave while a widget is still fetching or solving.
+  window.Bollwark.remove = target => {
+    const widget = findWidget(target);
+    if (!widget) return;
+    widget._lifetime.abort();
+    widget._clearPuzzleRefresh();
+    widget._teardownBehaviorListeners();
+    document.removeEventListener("visibilitychange", widget._onVisibilityChange);
+    widget._form?.removeEventListener("submit", widget._onSubmit, true);
+    widget._tokenInput?.remove();
+    widget.container.replaceChildren();
+    delete widget.container.dataset.bollwarkMounted;
+    const instances = window.Bollwark._instances;
+    instances.splice(instances.indexOf(widget), 1);
+  };
 
   // ── Token helper ──
 
@@ -1334,7 +1370,7 @@
     const direct = instances.find((i) => i.container === target);
     if (direct) return direct;
     if (typeof target.querySelector === "function") {
-      const el = target.querySelector("[data-sitekey]");
+      const el = target.querySelector(MOUNT);
       if (el) return instances.find((i) => i.container === el) || null;
     }
     return null;

@@ -168,3 +168,50 @@ test("honeypot: filling the trap should fail verification", async ({ page }) => 
   // any other signal weights.
   await expect(result).toContainText('"success": false', { timeout: 15_000 });
 });
+
+test("reset isolates pending fetches, refreshes and workers", async ({ page }) => {
+  await page.setContent('<form><div data-bollwark-sitekey="test-only"></div></form>');
+  await page.evaluate(() => {
+    (window as any).pending = [];
+    window.fetch = () => new Promise(resolve => (window as any).pending.push((id: string) =>
+      resolve({ ok: true, json: async () => ({ tier: "invisible_pass", challenge_id: id, prefix: id, expires_in_secs: 300 }) } as Response)
+    ));
+  });
+  await page.addScriptTag({ path: "../static/captcha-widget.js" });
+  const result = await page.evaluate(async () => {
+    const { Bollwark, pending } = window as any;
+    const widget = Bollwark._instances[0];
+    const form = document.querySelector("form");
+    const workers: any[] = [];
+    const tokens: string[] = [];
+    const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+    widget._createWorker = async () => ({
+      postMessage({ prefix }: { prefix: string }) { workers.push(Object.assign(this, { prefix })); },
+      terminate() { Object.assign(this, { stopped: true }); },
+    });
+    widget._injectToken = (id: string) => tokens.push(id);
+    Bollwark.reset(form);
+    pending.shift()("stale");
+    await tick();
+    pending.shift()("first");
+    await tick();
+    const solved = { data: { type: "solved", nonce: 0 } };
+    workers[0].onmessage(solved);
+    await tick();
+    widget._clearPuzzleRefresh();
+    const refresh = widget._refreshPuzzle();
+    pending.shift()("refresh");
+    await tick();
+    Bollwark.reset(form);
+    pending.shift()("second");
+    await tick();
+    workers[1].onmessage(solved);
+    await refresh;
+    const active = !workers[2].stopped;
+    workers[2].onmessage(solved);
+    await tick();
+    Bollwark.remove(form);
+    return { started: workers.map(w => w.prefix), tokens, active, stopped: workers.every(w => w.stopped) };
+  });
+  expect(result).toEqual({ started: ["first", "refresh", "second"], tokens: ["first", "second"], active: true, stopped: true });
+});

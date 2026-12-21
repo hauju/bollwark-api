@@ -175,6 +175,23 @@ The alias matters because the legacy `/static/` path serves the *current* widget
 
 </details>
 
+### Running alongside reCAPTCHA
+
+Use a dedicated mount point and the scoped loader to avoid claiming another
+provider's `data-sitekey`. Load the script once per page.
+
+```html
+<div data-bollwark-sitekey="PUBLIC_SITE_KEY"></div>
+<script src="https://api.bollwark.eu/v1/widget.js" data-bollwark-only defer></script>
+```
+
+Keep your current server check active. While comparing, send Bollwark the
+opaque token separately and record its challenge ID alongside the submission.
+Monitor mode still rejects invalid proofs. In the site dashboard, Protection
+Preview replays accepted submissions against a verify threshold. Review labels
+and enable enforcement before removing the previous check. Use
+`Bollwark.reset(form)` after an AJAX attempt consumes a token.
+
 ### Widget Modes
 
 The widget has two modes selected via `data-mode`:

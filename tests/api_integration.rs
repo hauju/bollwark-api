@@ -1445,14 +1445,15 @@ async fn test_normal_submit_with_reasonable_time_passes() {
 async fn test_verify_accepts_opaque_token() {
     // The widget hex-encodes a JSON blob and the form host forwards it as a
     // single opaque `token` — no parsing on the host side.
-    let (app, store) = test_app_with_store(|_| {});
+    let (app, store, state) = test_app_with_state(|b| b.enable_admin = true);
     let site = create_test_site(&app).await;
     let (_, puzzle) = get_test_puzzle(&app, &site.site_key.to_string()).await;
     let puzzle = puzzle.unwrap();
     let nonce = solve_challenge(&puzzle.prefix, puzzle.difficulty);
     backdate_challenge(&store, puzzle.challenge_id, 5).await;
 
-    let inner = serde_json::json!({ "challenge_id": puzzle.challenge_id, "nonce": nonce });
+    let inner = serde_json::json!({ "challenge_id": puzzle.challenge_id, "nonce": nonce,
+        "behavior":{"solve_ms":317,"interactions":3} });
     let token = hex::encode(serde_json::to_vec(&inner).unwrap());
 
     let verify_body = serde_json::json!({ "token": token });
@@ -1470,6 +1471,11 @@ async fn test_verify_accepts_opaque_token() {
         .unwrap();
     let result: VerifyResponse = serde_json::from_slice(&body).unwrap();
     assert!(result.success, "opaque token round-trip should verify");
+    state.decision_log.as_ref().unwrap().flush().await.unwrap();
+    let path = format!("/v1/admin/analytics?site_key={}", site.site_key);
+    let (status, analytics) = admin_req(&app, "GET", &path, Some(TEST_ADMIN_TOKEN), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(analytics["solve_times"], serde_json::json!([[320, 1]]));
 }
 
 #[tokio::test]
@@ -2168,6 +2174,95 @@ async fn test_feedback_labels_only_the_callers_own_challenge() {
     assert_eq!(
         feedback_req(&app, &site.secret_key, cid, "spam").await,
         StatusCode::NO_CONTENT
+    );
+}
+
+#[tokio::test]
+async fn decisions_page_uses_last_displayed_row_as_exclusive_cursor() {
+    let (app, _, state) = test_app_with_state(|b| b.enable_admin = true);
+    let site = create_test_site(&app).await;
+    for _ in 0..27 {
+        let (status, _) = get_test_puzzle(&app, &site.site_key.to_string()).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    state.decision_log.as_ref().unwrap().flush().await.unwrap();
+    let path = format!("/v1/admin/sites/{}/decisions", site.site_key);
+    let token = Some(TEST_ADMIN_TOKEN);
+    let (_, first) = admin_req(&app, "GET", &path, token, None).await;
+    let first = first.as_array().unwrap();
+    assert_eq!(first.len(), 26);
+    let before = first[24]["id"].as_i64().unwrap();
+    let (_, next) = admin_req(&app, "GET", &format!("{path}?before={before}"), token, None).await;
+    let next = next.as_array().unwrap();
+    assert_eq!(next.len(), 2);
+    assert_eq!(next[0], first[25]);
+    let ids: std::collections::HashSet<_> = first[..25]
+        .iter()
+        .chain(next)
+        .map(|row| row["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 27);
+}
+
+#[tokio::test]
+async fn dashboard_decisions_and_feedback_are_site_scoped() {
+    let (app, store, state) = test_app_with_state(|b| b.enable_admin = true);
+    let site = create_test_site(&app).await;
+    let other = create_test_site(&app).await;
+    let cid = solve_and_verify_once(&app, &store, &site).await;
+    state.decision_log.as_ref().unwrap().flush().await.unwrap();
+
+    let path = format!("/v1/admin/sites/{}/decisions", site.site_key);
+    let foreign = format!("/v1/admin/sites/{}/decisions", other.site_key);
+    let label = Some(serde_json::json!({"challenge_id":cid,"verdict":"legit"}));
+    let token = Some(TEST_ADMIN_TOKEN);
+    assert_eq!(
+        admin_req(&app, "GET", &path, None, None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        admin_req(&app, "POST", &path, None, label.clone()).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        admin_req(&app, "GET", &foreign, token, None).await.1,
+        serde_json::json!([])
+    );
+    assert_eq!(
+        admin_req(&app, "POST", &foreign, token, label.clone())
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        admin_req(&app, "POST", &path, token, label).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let (status, rows) = admin_req(&app, "GET", &format!("{path}?q={cid}"), token, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let preview = format!("/v1/admin/sites/{}/preview?hours=24", site.site_key);
+    assert_eq!(
+        admin_req(&app, "GET", &preview, None, None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, result) = admin_req(&app, "GET", &preview, token, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result["block_min"], state.config.verify_block_min);
+    assert_eq!(result["buckets"][0]["legit"], 1);
+    let other_preview = format!("/v1/admin/sites/{}/preview", other.site_key);
+    assert_eq!(
+        admin_req(&app, "GET", &other_preview, token, None).await.1["buckets"],
+        serde_json::json!([])
+    );
+    assert_eq!(rows[0]["label"], "legit");
+    assert_eq!(rows[0]["challenge_id"], cid.to_string());
+    assert!(rows[0].get("ip").is_none());
+    let before = rows[0]["id"].as_i64().unwrap();
+    assert_eq!(
+        admin_req(&app, "GET", &format!("{path}?before={before}"), token, None)
+            .await
+            .1,
+        serde_json::json!([])
     );
 }
 

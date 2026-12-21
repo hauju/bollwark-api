@@ -43,6 +43,12 @@ Open `http://localhost:3000/static/testsite.html` for a working harness that exe
 
 For a full application walkthrough, see **[INTEGRATION.md](./INTEGRATION.md)**.
 
+### Framework examples
+
+[WordPress and Contact Form 7](integrations/wordpress/) · [Next.js and React](integrations/nextjs/) · [Laravel](integrations/laravel/) · [Auth.js and Better Auth](integrations/auth/) · [Rust and Axum](integrations/axum/)
+
+[Moving from reCAPTCHA](INTEGRATION.md#running-alongside-recaptcha) covers side-by-side installation and Protection Preview.
+
 ## Embedding the widget
 
 ```html
@@ -77,6 +83,8 @@ The widget evaluates its risk tier once on mount (matching Turnstile / hCaptcha 
 | `GET /healthz` | None | Liveness probe. Always returns `200 ok`. |
 | `GET /v1/admin/sessions[/:id]` | Bearer (`ADMIN_TOKEN`) | Decision log read API. Mounted only when `ADMIN_DB_PATH` is set. |
 | `GET /v1/admin/stats` | Bearer (`ADMIN_TOKEN`) | Aggregate decision-log stats (counts, tier/decision breakdowns) for the dashboard. |
+| `GET /v1/admin/sites/:id/decisions` | Bearer (`ADMIN_TOKEN`) | Newest site decisions with signals and feedback. Filter by `hours`, partial challenge ID `q` or `review=true`. Display 25 rows. A 26th indicates more results, fetched with `before` set to the last displayed row ID. |
+| `POST /v1/admin/sites/:id/decisions` | Bearer (`ADMIN_TOKEN`) | Label a check with `challenge_id` and `verdict` (`spam` or `legit`). Returns 204 or 404 when the check does not belong to this site. |
 | `GET /v1/admin/sites` | Bearer (`ADMIN_TOKEN`) | List registered sites with activity aggregates from the decision log. |
 | `PUT /v1/admin/sites/:id/name` | Bearer (`ADMIN_TOKEN`) | Rename a site. A label only — no credential or scoring change. |
 | `POST /v1/admin/sites/:id/rotate` | Bearer (`ADMIN_TOKEN`) | Generate a new `secret_key` for a site; the old one is invalidated immediately. |
